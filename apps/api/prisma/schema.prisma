@@ -1,0 +1,347 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DataSourceKind {
+  METABASE
+  GATEWAY
+  SETTLEMENT
+  TRANSACTION
+  CUSTOM
+}
+
+enum UploadStatus {
+  PENDING
+  PARSING
+  PARSED
+  FAILED
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  RETRYING
+}
+
+enum MetricUnit {
+  PERCENT
+  COUNT
+  CURRENCY
+  RATIO
+  CUSTOM
+}
+
+enum AlertSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum AlertState {
+  OPEN
+  ACKNOWLEDGED
+  RESOLVED
+}
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  passwordHash String
+  firstName    String?
+  lastName     String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  deletedAt    DateTime?
+
+  roleAssignments  RoleAssignment[]
+  refreshTokens    RefreshToken[]
+  uploadedFiles    FileUpload[]        @relation("UploadedBy")
+  authoredVersions AnalysisVersion[]   @relation("VersionAuthor")
+  auditLogs        AuditLog[]          @relation("Actor")
+  notifications    Notification[]
+}
+
+model Role {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  displayName String
+  permissions String[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  assignments RoleAssignment[]
+}
+
+model RoleAssignment {
+  id     String @id @default(cuid())
+  userId String
+  roleId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roleId])
+  @@index([userId])
+}
+
+model RefreshToken {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model DataSource {
+  id         String          @id @default(cuid())
+  name       String
+  kind       DataSourceKind
+  configJson Json?
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+  deletedAt  DateTime?
+
+  dictionaryEntries DataDictionaryEntry[]
+  fileUploads       FileUpload[]
+  ingestedRows      IngestedRow[]
+
+  @@index([kind])
+  @@index([deletedAt])
+}
+
+model DataDictionaryEntry {
+  id              String    @id @default(cuid())
+  dataSourceId    String
+  columnName      String
+  dataType        String
+  description     String?
+  exampleValues   String[]  @default([])
+  isRequired      Boolean   @default(false)
+  notes           String?
+  metabaseNotes   String?
+  gatewayNotes    String?
+  usedByMetricIds String[]  @default([])
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  deletedAt       DateTime?
+
+  dataSource DataSource @relation(fields: [dataSourceId], references: [id], onDelete: Cascade)
+
+  @@unique([dataSourceId, columnName])
+  @@index([dataSourceId])
+}
+
+model FileUpload {
+  id           String       @id @default(cuid())
+  dataSourceId String
+  originalName String
+  storagePath  String
+  mimeType     String
+  sizeBytes    Int
+  status       UploadStatus @default(PENDING)
+  errorJson    Json?
+  uploadedById String
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  deletedAt    DateTime?
+
+  dataSource    DataSource     @relation(fields: [dataSourceId], references: [id])
+  uploadedBy    User           @relation("UploadedBy", fields: [uploadedById], references: [id])
+  metricResults MetricResult[]
+  ingestedRows  IngestedRow[]
+
+  @@index([status, createdAt])
+  @@index([dataSourceId])
+}
+
+model IngestedRow {
+  id           String    @id @default(cuid())
+  fileUploadId String
+  dataSourceId String
+  rowIndex     Int
+  dataJson     Json
+  eventDate    DateTime?
+  createdAt    DateTime  @default(now())
+
+  fileUpload FileUpload @relation(fields: [fileUploadId], references: [id], onDelete: Cascade)
+  dataSource DataSource @relation(fields: [dataSourceId], references: [id])
+
+  @@index([dataSourceId, eventDate])
+  @@index([fileUploadId])
+}
+
+model AnalysisMethodology {
+  id               String    @id @default(cuid())
+  metricKey        String
+  title            String
+  description      String?
+  rationale        String?
+  currentVersionId String?   @unique
+  isActive         Boolean   @default(true)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  deletedAt        DateTime?
+
+  versions          AnalysisVersion[]  @relation("MethodologyVersions")
+  currentVersion    AnalysisVersion?   @relation("MethodologyCurrent", fields: [currentVersionId], references: [id])
+  metricDefinitions MetricDefinition[]
+
+  @@index([metricKey, isActive])
+  @@index([deletedAt])
+}
+
+model AnalysisVersion {
+  id               String   @id @default(cuid())
+  methodologyId  String
+  version          Int
+  calculationLogic String?  @db.Text
+  formula          String?
+  inputColumnsJson Json?
+  exclusionsJson   Json?
+  thresholdsJson   Json?
+  examplesJson     Json?
+  notes            String?  @db.Text
+  authorId         String
+  createdAt        DateTime @default(now())
+
+  methodology        AnalysisMethodology @relation("MethodologyVersions", fields: [methodologyId], references: [id], onDelete: Cascade)
+  author             User                @relation("VersionAuthor", fields: [authorId], references: [id])
+  methodologyCurrent AnalysisMethodology? @relation("MethodologyCurrent")
+
+  @@unique([methodologyId, version])
+  @@index([methodologyId])
+}
+
+model MetricDefinition {
+  id             String     @id @default(cuid())
+  methodologyId  String
+  metricKey      String
+  aggregationJson Json
+  filtersJson     Json?
+  groupByJson     Json?
+  outputUnit      MetricUnit
+  isActive        Boolean    @default(true)
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+  deletedAt       DateTime?
+
+  methodology AnalysisMethodology @relation(fields: [methodologyId], references: [id], onDelete: Cascade)
+  results     MetricResult[]
+  alerts      Alert[]
+
+  @@index([metricKey, isActive])
+  @@index([methodologyId])
+}
+
+model MetricResult {
+  id                 String   @id @default(cuid())
+  metricDefinitionId String
+  periodStart        DateTime
+  periodEnd          DateTime
+  dimensionsJson     Json?
+  value              Float
+  sourceUploadId     String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  metricDefinition MetricDefinition @relation(fields: [metricDefinitionId], references: [id], onDelete: Cascade)
+  sourceUpload     FileUpload?      @relation(fields: [sourceUploadId], references: [id])
+
+  @@index([metricDefinitionId, periodStart])
+  @@index([periodStart])
+}
+
+model JobRun {
+  id          String    @id @default(cuid())
+  name        String
+  queue       String
+  status      JobStatus @default(PENDING)
+  attempts    Int       @default(0)
+  payloadJson Json?
+  resultJson  Json?
+  error       String?   @db.Text
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([status, createdAt])
+  @@index([queue])
+}
+
+model AIInsight {
+  id          String   @id @default(cuid())
+  prompt      String   @db.Text
+  contextJson Json?
+  summary     String   @db.Text
+  keyTrend    String?  @db.Text
+  anomalies   String[] @default([])
+  reasons     String[] @default([])
+  actions     String[] @default([])
+  confidence  Float?
+  followUps   String[] @default([])
+  model       String?
+  latencyMs   Int?
+  userId      String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([createdAt])
+}
+
+model Alert {
+  id                 String        @id @default(cuid())
+  metricDefinitionId String
+  rule               String        @db.Text
+  severity           AlertSeverity
+  state              AlertState    @default(OPEN)
+  triggeredAt        DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+  deletedAt          DateTime?
+
+  metricDefinition MetricDefinition @relation(fields: [metricDefinitionId], references: [id], onDelete: Cascade)
+
+  @@index([state, severity])
+  @@index([metricDefinitionId])
+}
+
+model Notification {
+  id         String    @id @default(cuid())
+  userId     String
+  kind       String
+  payloadJson Json?
+  readAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String
+  entity     String
+  entityId   String?
+  diffJson   Json?
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation("Actor", fields: [actorId], references: [id])
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+}

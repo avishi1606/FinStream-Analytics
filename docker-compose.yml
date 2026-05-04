@@ -1,0 +1,84 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: paymentsx-postgres
+    environment:
+      POSTGRES_USER: paymentsx
+      POSTGRES_PASSWORD: paymentsx
+      POSTGRES_DB: paymentsx
+    ports:
+      - '5532:5432'
+    volumes:
+      - paymentsx-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U paymentsx -d paymentsx']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: paymentsx-redis
+    ports:
+      - '6479:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  adminer:
+    image: adminer:latest
+    container_name: paymentsx-adminer
+    ports:
+      - '8180:8080'
+    depends_on:
+      - postgres
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/api.Dockerfile
+    container_name: paymentsx-api
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://paymentsx:paymentsx@postgres:5432/paymentsx?schema=public
+      REDIS_URL: redis://redis:6379
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev_access_secret_change_me_in_production_xx}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-dev_refresh_secret_change_me_in_production_xx}
+      JWT_ACCESS_EXPIRES: 15m
+      JWT_REFRESH_EXPIRES: 7d
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      STORAGE_DIR: /app/apps/api/storage/uploads
+      CORS_ORIGIN: http://localhost:3100
+      PORT: 4200
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@paymentsx.local}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-changeme_dev_only}
+    ports:
+      - '4200:4200'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - paymentsx-uploads:/app/apps/api/storage/uploads
+
+  web:
+    build:
+      context: .
+      dockerfile: infra/docker/web.Dockerfile
+    container_name: paymentsx-web
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: http://localhost:4200/api
+      PORT: 3100
+    ports:
+      - '3100:3100'
+    depends_on:
+      - api
+
+volumes:
+  paymentsx-pg:
+  paymentsx-uploads:
