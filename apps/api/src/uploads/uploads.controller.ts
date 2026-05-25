@@ -64,17 +64,16 @@ export class UploadsController {
       properties: {
         file: { type: 'string', format: 'binary' },
         dataSourceId: { type: 'string' },
+        paymentGateway: { type: 'string' },
       },
       required: ['file', 'dataSourceId'],
     },
   })
-  upload(
-    @Req() req: AuthedRequest,
-    @UploadedFile() file: Express.Multer.File,
-  ) {
-    const dataSourceId = (req.body as { dataSourceId?: string }).dataSourceId;
+  upload(@Req() req: AuthedRequest, @UploadedFile() file: Express.Multer.File) {
+    const body = req.body as { dataSourceId?: string; paymentGateway?: string };
+    const dataSourceId = body.dataSourceId;
     if (!file) throw new BadRequestException('file is required');
     if (!dataSourceId) throw new BadRequestException('dataSourceId is required');
-    return this.svc.saveUpload(file, dataSourceId, req.user.id);
+    return this.svc.saveUpload(file, dataSourceId, req.user.id, body.paymentGateway);
   }
 }

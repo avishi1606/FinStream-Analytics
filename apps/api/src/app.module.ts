@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
+import { join } from 'path';
 import { BullModule } from '@nestjs/bullmq';
 import { validateEnv, type Env } from './config/env.schema';
 import { PrismaModule } from './prisma/prisma.module';
@@ -23,6 +24,11 @@ import { QUEUES } from './jobs/queues';
     ConfigModule.forRoot({
       isGlobal: true,
       validate: validateEnv,
+      envFilePath: [
+        join(__dirname, '../../../.env'),
+        join(process.cwd(), '.env'),
+        join(process.cwd(), '../../.env'),
+      ],
     }),
     PrismaModule,
     AuditModule,

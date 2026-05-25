@@ -15,14 +15,50 @@ function normalizeKey(k: string): string {
   return k.trim().toLowerCase().replace(/\s+/g, '_');
 }
 
-function normalizeRow(raw: Record<string, unknown>): Record<string, unknown> {
+export const FINANCIAL_ACTION_SOURCE_ID = 'seed_financial_action';
+
+function normalizeRow(
+  raw: Record<string, unknown>,
+  opts?: { skipGatewayDefault?: boolean; taggedGateway?: string },
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw)) {
     out[normalizeKey(k)] = typeof v === 'string' ? v.trim() : v;
   }
+  if (!opts?.skipGatewayDefault) {
+    if (out.payment_gateway == null || out.payment_gateway === '') {
+      out.payment_gateway = 'Default Gateway';
+    }
+    if (out.payment_method == null || out.payment_method === '') {
+      out.payment_method = 'Default Method';
+    }
+  } else if (opts.taggedGateway) {
+    if (out.payment_gateway == null || out.payment_gateway === '') {
+      out.payment_gateway = opts.taggedGateway;
+    }
+  }
   return out;
 }
 
+const DATE_COLUMN_CANDIDATES = [
+  'post_date',
+  'created_at',
+  'created',
+  'date',
+  'event_date',
+  'timestamp',
+  'transaction_date',
+];
+
+function resolveDateColumn(cfg: { dateColumn?: string }, sample: Record<string, unknown>): string {
+  const preferred = cfg.dateColumn ? [normalizeKey(cfg.dateColumn)] : [];
+  for (const c of [...preferred, ...DATE_COLUMN_CANDIDATES]) {
+    if (sample[c] != null && sample[c] !== '') return c;
+  }
+  return preferred[0] ?? 'created_at';
+}
+
+/** Parse dates from Metabase/gateway exports (often DD-MM-YYYY, e.g. 06-05-2026 = 6 May 2026). */
 function parseDateLoose(v: unknown): Date | null {
   if (v == null || v === '') return null;
   if (v instanceof Date) return v;
@@ -31,7 +67,31 @@ function parseDateLoose(v: unknown): Date | null {
     return Number.isNaN(d.getTime()) ? null : d;
   }
   if (typeof v === 'string') {
-    const d = new Date(v);
+    const s = v.trim();
+    const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (iso) {
+      const d = new Date(Date.UTC(+iso[1], +iso[2] - 1, +iso[3], 12, 0, 0));
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+    const dmy = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:\s|T|$)/);
+    if (dmy) {
+      let day = parseInt(dmy[1], 10);
+      let month = parseInt(dmy[2], 10);
+      const year = parseInt(dmy[3], 10);
+      if (day > 12 && month <= 12) {
+        /* 31-05-2026 */
+      } else if (month > 12 && day <= 12) {
+        [day, month] = [month, day];
+      } else if (day <= 12 && month <= 12) {
+        /* Ambiguous 06-05-2026 — prefer day-first (common in EU/IN exports). */
+        [day, month] = [day, month];
+      }
+      if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+        const d = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+        if (!Number.isNaN(d.getTime())) return d;
+      }
+    }
+    const d = new Date(s);
     return Number.isNaN(d.getTime()) ? null : d;
   }
   return null;
@@ -50,6 +110,7 @@ export class UploadsService {
     file: Express.Multer.File,
     dataSourceId: string,
     userId: string,
+    paymentGateway?: string,
   ) {
     const source = await this.prisma.dataSource.findFirst({
       where: { id: dataSourceId, deletedAt: null },
@@ -64,6 +125,11 @@ export class UploadsService {
     const storagePath = join(baseDir, filename);
     await writeFile(storagePath, file.buffer);
 
+    const tag =
+      paymentGateway?.trim() && dataSourceId === FINANCIAL_ACTION_SOURCE_ID
+        ? paymentGateway.trim().toLowerCase().replace(/\s+/g, '_')
+        : undefined;
+
     const upload = await this.prisma.fileUpload.create({
       data: {
         id,
@@ -74,6 +140,7 @@ export class UploadsService {
         sizeBytes: file.size,
         status: 'PENDING',
         uploadedById: userId,
+        ...(tag ? { errorJson: { paymentGateway: tag } as Prisma.InputJsonValue } : {}),
       },
     });
 
@@ -163,15 +230,27 @@ export class UploadsService {
         return;
       }
 
-      const cfg =
-        (upload.dataSource.configJson as { dateColumn?: string } | null) ?? {};
-      const dateColumn = normalizeKey(cfg.dateColumn ?? 'created');
+      const cfg = (upload.dataSource.configJson as { dateColumn?: string } | null) ?? {};
+      const isFinancial = upload.dataSourceId === FINANCIAL_ACTION_SOURCE_ID;
+      const uploadMeta = (upload.errorJson as { paymentGateway?: string } | null) ?? {};
+      const taggedGateway = uploadMeta.paymentGateway;
+      const sample =
+        result.rows.length > 0
+          ? normalizeRow(result.rows[0] as Record<string, unknown>, {
+              skipGatewayDefault: isFinancial,
+              taggedGateway,
+            })
+          : {};
+      const dateColumn = resolveDateColumn(cfg, sample);
 
       // Wipe any prior IngestedRow rows for this upload so reprocessing is idempotent.
       await this.prisma.ingestedRow.deleteMany({ where: { fileUploadId: uploadId } });
 
       const records = result.rows.map((raw, i) => {
-        const data = normalizeRow(raw);
+        const data = normalizeRow(raw, {
+          skipGatewayDefault: isFinancial,
+          taggedGateway,
+        });
         const eventDate = parseDateLoose(data[dateColumn]);
         return {
           fileUploadId: uploadId,
@@ -211,6 +290,7 @@ export class UploadsService {
           errorJson: {
             rowCount: records.length,
             dateColumn,
+            paymentGateway: taggedGateway ?? null,
             minEventDate: minDate?.toISOString() ?? null,
             maxEventDate: maxDate?.toISOString() ?? null,
             datedRows,

@@ -10,6 +10,9 @@ import { DataView } from '@/components/data-view';
 import { DataTable } from '@/components/data-table';
 import { Badge } from '@/components/ui/badge';
 import type { ColumnDef } from '@tanstack/react-table';
+import { PAYMENT_GATEWAYS } from '@/lib/gateways';
+
+const FINANCIAL_SOURCE_ID = 'seed_financial_action';
 
 type DataSource = { id: string; name: string; kind: string };
 type Upload = {
@@ -54,6 +57,7 @@ export default function UploadsPage() {
   const qc = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
   const [sourceId, setSourceId] = useState<string>('');
+  const [paymentGateway, setPaymentGateway] = useState<string>('checkout');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [banner, setBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
@@ -67,9 +71,7 @@ export default function UploadsPage() {
     queryFn: async () => (await apiClient.get<Upload[]>('/uploads')).data,
     refetchInterval: (query) => {
       const data = query.state.data as Upload[] | undefined;
-      const stillProcessing = data?.some(
-        (u) => u.status === 'PENDING' || u.status === 'PARSING',
-      );
+      const stillProcessing = data?.some((u) => u.status === 'PENDING' || u.status === 'PARSING');
       return stillProcessing ? 2000 : false;
     },
   });
@@ -79,6 +81,9 @@ export default function UploadsPage() {
       const fd = new FormData();
       fd.append('file', file);
       fd.append('dataSourceId', sourceId);
+      if (sourceId === FINANCIAL_SOURCE_ID) {
+        fd.append('paymentGateway', paymentGateway);
+      }
       // IMPORTANT: do NOT set Content-Type manually — axios + the browser will
       // auto-add the correct `multipart/form-data; boundary=...` header. Setting
       // it manually without a boundary breaks the upload silently.
@@ -172,6 +177,7 @@ export default function UploadsPage() {
     [reprocess],
   );
 
+  const isFinancialSource = sourceId === FINANCIAL_SOURCE_ID;
   const fileTooLarge = selectedFile != null && selectedFile.size > MAX_BYTES;
   const submitDisabled = upload.isPending || !selectedFile || !sourceId || fileTooLarge;
 
@@ -180,7 +186,7 @@ export default function UploadsPage() {
       <div>
         <h1 className="text-2xl font-semibold">Uploads</h1>
         <p className="text-sm text-muted-foreground">
-          CSV / XLSX exports from Metabase, gateway, and settlement sources.
+          CSV / XLSX from Metabase, gateway exports, settlement, and financial action reports.
         </p>
       </div>
 
@@ -223,6 +229,20 @@ export default function UploadsPage() {
                 </option>
               ))}
             </select>
+            {isFinancialSource && (
+              <select
+                className="h-10 rounded-md border bg-background px-3 text-sm"
+                value={paymentGateway}
+                onChange={(e) => setPaymentGateway(e.target.value)}
+                aria-label="Payment gateway"
+              >
+                {PAYMENT_GATEWAYS.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.label}
+                  </option>
+                ))}
+              </select>
+            )}
             <input
               ref={fileRef}
               type="file"
@@ -234,8 +254,7 @@ export default function UploadsPage() {
             {selectedFile && (
               <span
                 className={
-                  'text-xs ' +
-                  (fileTooLarge ? 'text-destructive' : 'text-muted-foreground')
+                  'text-xs ' + (fileTooLarge ? 'text-destructive' : 'text-muted-foreground')
                 }
               >
                 {fmtBytes(selectedFile.size)}

@@ -1,20 +1,20 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
 import { useTheme } from 'next-themes';
-import { Moon, Sun, LogOut } from 'lucide-react';
+import { Moon, Sun } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { fetchMe, logout, type Me } from '@/lib/auth';
-import { useRouter } from 'next/navigation';
+import { fetchMe, type Me } from '@/lib/auth';
 
 export function Header() {
   const { theme, setTheme } = useTheme();
   const [me, setMe] = useState<Me | null>(null);
-  const router = useRouter();
 
   useEffect(() => {
     fetchMe().then(setMe);
+    const onFocus = () => fetchMe().then(setMe);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
   }, []);
 
   return (
@@ -30,26 +30,7 @@ export function Header() {
           <Sun className="h-4 w-4 dark:hidden" />
           <Moon className="hidden h-4 w-4 dark:block" />
         </Button>
-        {me ? (
-          <>
-            <span className="text-sm text-muted-foreground">{me.email}</span>
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={async () => {
-                await logout();
-                router.push('/login');
-              }}
-              aria-label="Log out"
-            >
-              <LogOut className="h-4 w-4" />
-            </Button>
-          </>
-        ) : (
-          <Button asChild size="sm">
-            <Link href="/login">Sign in</Link>
-          </Button>
-        )}
+        {me ? <span className="text-sm text-muted-foreground">{me.email}</span> : null}
       </div>
     </header>
   );

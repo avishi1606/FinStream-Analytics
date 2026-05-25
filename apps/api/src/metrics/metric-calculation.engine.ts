@@ -191,13 +191,67 @@ type MultiStatusPivotSpec = {
   headlineRate?: string;
 };
 
+/**
+ * sum_ratio_by_date_v1
+ *
+ * Per-day (and optional dimension) sum ratio:
+ *   rate = (Σ numeratorField) / (Σ denominatorField) * multiplier
+ *
+ * Used for financial action reports: fee % = sum(acquirer fees) / sum(gross amount) by post date.
+ */
+type SumRatioByDateSpec = {
+  engine: 'sum_ratio_by_date_v1';
+  dataSourceId: string;
+  numeratorField: string;
+  denominatorField: string;
+  multiplier?: number;
+  valueOp?: 'sum' | 'abs_sum';
+  where?: FilterMap;
+  /** Extra dimensions grouped with date, e.g. ["payment_gateway"]. */
+  groupBy?: string[];
+  groupByDate?: boolean;
+};
+
 type AnyAggregationSpec =
   | CountRatioSpec
   | CountSpec
   | GroupedCountRatioAvgSpec
   | CurrencyNormalisedRatioSpec
   | MultiStatusPivotSpec
+  | SumRatioByDateSpec
   | { engine: string };
+
+function parseAmount(v: unknown): number | null {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const cleaned = v
+      .trim()
+      .replace(/,/g, '')
+      .replace(/[^\d.-]/g, '');
+    if (!cleaned) return null;
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/** Pick amount from primary column if present on row; else try fallbacks (never treat 0 as missing). */
+function pickField(
+  data: Record<string, unknown>,
+  primary: string,
+  fallbacks: string[],
+): number | null {
+  if (Object.prototype.hasOwnProperty.call(data, primary)) {
+    return parseAmount(data[primary]);
+  }
+  for (const k of fallbacks) {
+    if (Object.prototype.hasOwnProperty.call(data, k)) {
+      return parseAmount(data[k]);
+    }
+  }
+  return null;
+}
 
 function rowMatches(filters: FilterMap | undefined, data: Record<string, unknown>): boolean {
   if (!filters) return true;
@@ -214,7 +268,12 @@ function rowMatches(filters: FilterMap | undefined, data: Record<string, unknown
     if (op.gte !== undefined && !(Number.isFinite(num) && num >= op.gte)) return false;
     if (op.lt !== undefined && !(Number.isFinite(num) && num < op.lt)) return false;
     if (op.lte !== undefined && !(Number.isFinite(num) && num <= op.lte)) return false;
-    if (op.contains !== undefined && !String(raw ?? '').toLowerCase().includes(op.contains.toLowerCase())) {
+    if (
+      op.contains !== undefined &&
+      !String(raw ?? '')
+        .toLowerCase()
+        .includes(op.contains.toLowerCase())
+    ) {
       return false;
     }
   }
@@ -246,18 +305,33 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
         return this.computeCurrencyNormalisedRatio(spec as CurrencyNormalisedRatioSpec, ctx);
       case 'multi_status_pivot_v1':
         return this.computeMultiStatusPivot(spec as MultiStatusPivotSpec, ctx);
+      case 'sum_ratio_by_date_v1':
+        return this.computeSumRatioByDate(spec as SumRatioByDateSpec, ctx);
       default:
         throw new BadRequestException(`Unknown engine: ${spec.engine}`);
     }
   }
 
+  private rowWhere(dataSourceId: string, ctx: MetricCalculationContext) {
+    const base = {
+      dataSourceId,
+      ...(ctx.uploadId ? { fileUploadId: ctx.uploadId } : {}),
+    };
+    if (ctx.uploadId) {
+      return {
+        ...base,
+        OR: [{ eventDate: { gte: ctx.periodStart, lte: ctx.periodEnd } }, { eventDate: null }],
+      };
+    }
+    return {
+      ...base,
+      eventDate: { gte: ctx.periodStart, lte: ctx.periodEnd },
+    };
+  }
+
   private async loadRows(dataSourceId: string, ctx: MetricCalculationContext) {
     const rows = await this.prisma.ingestedRow.findMany({
-      where: {
-        dataSourceId,
-        eventDate: { gte: ctx.periodStart, lte: ctx.periodEnd },
-        ...(ctx.uploadId ? { fileUploadId: ctx.uploadId } : {}),
-      },
+      where: this.rowWhere(dataSourceId, ctx),
       select: { dataJson: true },
     });
     return rows.map((r) => r.dataJson as Record<string, unknown>);
@@ -265,11 +339,7 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
 
   private async loadRowsWithDate(dataSourceId: string, ctx: MetricCalculationContext) {
     const rows = await this.prisma.ingestedRow.findMany({
-      where: {
-        dataSourceId,
-        eventDate: { gte: ctx.periodStart, lte: ctx.periodEnd },
-        ...(ctx.uploadId ? { fileUploadId: ctx.uploadId } : {}),
-      },
+      where: this.rowWhere(dataSourceId, ctx),
       select: { dataJson: true, eventDate: true },
     });
     return rows.map((r) => ({
@@ -347,7 +417,12 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
       if (inNum) g.num += 1;
     }
 
-    const perGroup: Array<{ key: Record<string, unknown>; num: number; den: number; rate: number }> = [];
+    const perGroup: Array<{
+      key: Record<string, unknown>;
+      num: number;
+      den: number;
+      rate: number;
+    }> = [];
     let sum = 0;
     let counted = 0;
     for (const g of groups.values()) {
@@ -398,14 +473,13 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
     const numOp: CurrencyValueOp = spec.numerator?.valueOp ?? 'abs_sum';
     const denOp: CurrencyValueOp = spec.denominator?.valueOp ?? 'abs_sum';
     const multiplier = spec.multiplier ?? 1;
-    const groupByDims = Array.isArray(spec.groupBy) && spec.groupBy.length > 0 ? spec.groupBy : null;
+    const groupByDims =
+      Array.isArray(spec.groupBy) && spec.groupBy.length > 0 ? spec.groupBy : null;
     // groupByDate defaults true ONLY if no dimension grouping was requested.
     const groupByDate = groupByDims ? !!spec.groupByDate : spec.groupByDate !== false;
 
     const allRows = await this.loadRowsWithDate(spec.dataSourceId, ctx);
-    const filtered = spec.where
-      ? allRows.filter((r) => rowMatches(spec.where, r.data))
-      : allRows;
+    const filtered = spec.where ? allRows.filter((r) => rowMatches(spec.where, r.data)) : allRows;
 
     /** apply: 'count' contributes 1 per matching row; sum/abs_sum contribute the converted amount. */
     const contribution = (converted: number, op: CurrencyValueOp) => {
@@ -464,7 +538,10 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
       if (groupByDate && r.eventDate && (inNum || inDen)) {
         const dateKey = r.eventDate.toISOString().slice(0, 10);
         let b = perDate.get(dateKey);
-        if (!b) { b = newBucket(); perDate.set(dateKey, b); }
+        if (!b) {
+          b = newBucket();
+          perDate.set(dateKey, b);
+        }
         bumpBucket(b);
       }
 
@@ -476,7 +553,10 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
         }
         const k = JSON.stringify(dimKey);
         let entry = perDimension.get(k);
-        if (!entry) { entry = { key: dimKey, bucket: newBucket() }; perDimension.set(k, entry); }
+        if (!entry) {
+          entry = { key: dimKey, bucket: newBucket() };
+          perDimension.set(k, entry);
+        }
         bumpBucket(entry.bucket);
       }
     }
@@ -546,10 +626,118 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
     };
   }
 
-  private async computeMultiStatusPivot(
-    spec: MultiStatusPivotSpec,
-    ctx: MetricCalculationContext,
-  ) {
+  private async computeSumRatioByDate(spec: SumRatioByDateSpec, ctx: MetricCalculationContext) {
+    if (!spec.dataSourceId) {
+      throw new BadRequestException('sum_ratio_by_date_v1 requires dataSourceId');
+    }
+    if (!spec.numeratorField || !spec.denominatorField) {
+      throw new BadRequestException(
+        'sum_ratio_by_date_v1 requires numeratorField and denominatorField',
+      );
+    }
+
+    const numField = spec.numeratorField;
+    const denField = spec.denominatorField;
+    const numFallbacks = ['acquirer_fee', 'acquirer_f', 'acquirer_fees', 'acquirer_fess'];
+    const denFallbacks = ['gross_amount', 'gross_amo', 'gross_amo_1', 'gross_amo_2'];
+    const multiplier = spec.multiplier ?? 100;
+    const valueOp = spec.valueOp ?? 'sum';
+    const groupByDims = Array.isArray(spec.groupBy) && spec.groupBy.length > 0 ? spec.groupBy : [];
+    const groupByDate = spec.groupByDate !== false;
+
+    const contribute = (n: number) => (valueOp === 'abs_sum' ? Math.abs(n) : n);
+
+    const allRows = await this.loadRowsWithDate(spec.dataSourceId, ctx);
+    const filtered = spec.where ? allRows.filter((r) => rowMatches(spec.where, r.data)) : allRows;
+
+    type Bucket = { num: number; den: number; rowCount: number };
+    const newBucket = (): Bucket => ({ num: 0, den: 0, rowCount: 0 });
+    const totals = newBucket();
+    const perGroupMap = new Map<string, { key: Record<string, string>; bucket: Bucket }>();
+    let skippedRows = 0;
+
+    const groupKeyFor = (r: { data: Record<string, unknown>; eventDate: Date | null }) => {
+      const key: Record<string, string> = {};
+      if (groupByDate && r.eventDate) {
+        key.date = r.eventDate.toISOString().slice(0, 10);
+      }
+      for (const f of groupByDims) {
+        const v = r.data[f];
+        key[f] = v == null || v === '' ? '(unknown)' : String(v).trim();
+      }
+      if (!key.date && groupByDate) return null;
+      return JSON.stringify(key);
+    };
+
+    for (const r of filtered) {
+      const numAmt = pickField(r.data, numField, numFallbacks);
+      const denAmt = pickField(r.data, denField, denFallbacks);
+      if (numAmt == null && denAmt == null) {
+        skippedRows += 1;
+        continue;
+      }
+      const num = numAmt != null ? contribute(numAmt) : 0;
+      const den = denAmt != null ? contribute(denAmt) : 0;
+      totals.num += num;
+      totals.den += den;
+      totals.rowCount += 1;
+
+      const gk = groupKeyFor(r);
+      if (gk) {
+        let entry = perGroupMap.get(gk);
+        if (!entry) {
+          const parsed = JSON.parse(gk) as Record<string, string>;
+          entry = { key: parsed, bucket: newBucket() };
+          perGroupMap.set(gk, entry);
+        }
+        entry.bucket.num += num;
+        entry.bucket.den += den;
+        entry.bucket.rowCount += 1;
+      }
+    }
+
+    const value = totals.den === 0 ? 0 : (totals.num / totals.den) * multiplier;
+
+    const perGroup = Array.from(perGroupMap.values())
+      .map((e) => ({
+        key: e.key,
+        numerator: e.bucket.num,
+        denominator: e.bucket.den,
+        rowCount: e.bucket.rowCount,
+        rate: e.bucket.den === 0 ? 0 : (e.bucket.num / e.bucket.den) * multiplier,
+      }))
+      .sort((a, b) => {
+        const da = a.key.date ?? '';
+        const db = b.key.date ?? '';
+        if (da !== db) return da.localeCompare(db);
+        const ga = a.key.payment_gateway ?? '';
+        const gb = b.key.payment_gateway ?? '';
+        return ga.localeCompare(gb);
+      });
+
+    this.log.debug(
+      `sum_ratio_by_date_v1 ds=${spec.dataSourceId} num=${totals.num} den=${totals.den} value=${value} groups=${perGroup.length}`,
+    );
+
+    return {
+      value,
+      dimensions: {
+        engine: 'sum_ratio_by_date_v1',
+        numeratorField: numField,
+        denominatorField: denField,
+        multiplier,
+        valueOp,
+        numeratorTotal: totals.num,
+        denominatorTotal: totals.den,
+        rowsAfterFilter: filtered.length,
+        skippedRows,
+        groupBy: groupByDims.length ? groupByDims : undefined,
+        perGroup,
+      },
+    };
+  }
+
+  private async computeMultiStatusPivot(spec: MultiStatusPivotSpec, ctx: MetricCalculationContext) {
     if (!spec.dataSourceId) {
       throw new BadRequestException('multi_status_pivot_v1 requires dataSourceId');
     }
@@ -589,7 +777,9 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
     const byOuterInner = new Map<string, { outer: string; inner: string; counters: Counters }>();
 
     for (const r of filtered) {
-      const statusVal = String(r[spec.statusField] ?? '').trim().toLowerCase();
+      const statusVal = String(r[spec.statusField] ?? '')
+        .trim()
+        .toLowerCase();
       const bucket = bucketByStatus.get(statusVal);
 
       global.all += 1;
@@ -602,9 +792,15 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
       if (excludeBlankOuter && outerVal === '') continue;
 
       let oc = byOuter.get(outerVal);
-      if (!oc) { oc = newCounters(); byOuter.set(outerVal, oc); }
+      if (!oc) {
+        oc = newCounters();
+        byOuter.set(outerVal, oc);
+      }
       oc.all += 1;
-      if (bucket) { oc.bucket[bucket] += 1; oc.named += 1; }
+      if (bucket) {
+        oc.bucket[bucket] += 1;
+        oc.named += 1;
+      }
 
       const innerVal = String(r[innerKey] ?? '').trim();
       const oiKey = `${outerVal}\u0000${innerVal}`;
@@ -614,7 +810,10 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
         byOuterInner.set(oiKey, oi);
       }
       oi.counters.all += 1;
-      if (bucket) { oi.counters.bucket[bucket] += 1; oi.counters.named += 1; }
+      if (bucket) {
+        oi.counters.bucket[bucket] += 1;
+        oi.counters.named += 1;
+      }
     }
 
     const sumCounters = (tokens: StatusCounter[], c: Counters) =>
@@ -659,7 +858,8 @@ export class MetricCalculationEngineImpl implements MetricCalculationEngine {
       counters: Counters,
     ): PivotRow => {
       const rates: Record<string, number> = {};
-      for (const [name, def] of Object.entries(spec.rates)) rates[name] = computeRate(def, counters);
+      for (const [name, def] of Object.entries(spec.rates))
+        rates[name] = computeRate(def, counters);
       const volume: Record<string, number> = {};
       for (const [name, def] of Object.entries(spec.volumeShares ?? {})) {
         volume[name] = computeShare(def, counters);

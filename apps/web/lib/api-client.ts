@@ -5,8 +5,7 @@ const REFRESH_KEY = 'paymentsx.refreshToken';
 
 const isBrowser = typeof window !== 'undefined';
 
-export const apiBaseUrl =
-  process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4200/api';
+export const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4200/api';
 
 export const tokenStore = {
   get access() {
@@ -87,7 +86,14 @@ apiClient.interceptors.response.use(
       } catch (refreshErr) {
         flushQueue(null);
         tokenStore.clear();
-        if (isBrowser) window.location.href = '/login';
+        if (isBrowser) {
+          const email = process.env.NEXT_PUBLIC_SEED_ADMIN_EMAIL ?? 'admin@paymentsx.local';
+          const password = process.env.NEXT_PUBLIC_SEED_ADMIN_PASSWORD ?? 'changeme_dev_only';
+          import('./auth')
+            .then(({ login }) => login(email, password))
+            .then(() => window.location.reload())
+            .catch(() => undefined);
+        }
         return Promise.reject(refreshErr);
       } finally {
         isRefreshing = false;

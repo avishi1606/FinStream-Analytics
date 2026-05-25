@@ -2,20 +2,16 @@
 
 import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { Download } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
+import {
+  downloadPaymentPerformanceHtml,
+  type PaymentPerformancePivotRow,
+} from '@/lib/payment-performance-export';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
-
-type PivotRow = {
-  key: { payment_gateway?: string; payment_method?: string };
-  level: 'gateway' | 'method';
-  counts: { success?: number; cancelled?: number; failed?: number; fullRefund?: number; partialRefund?: number };
-  total: number;
-  totalAll: number;
-  rates: { successRate?: number; refundRate?: number; cancellationRate?: number };
-  volume: { overall?: number; success?: number };
-};
 
 type GlobalCounts = { all: number; named: number; buckets: Record<string, number> };
 
@@ -24,7 +20,11 @@ type PivotResult = {
   value: number;
   periodStart: string;
   periodEnd: string;
-  dimensionsJson: { perGroup: PivotRow[]; global: GlobalCounts; multiplier?: number };
+  dimensionsJson: {
+    perGroup: PaymentPerformancePivotRow[];
+    global: GlobalCounts;
+    multiplier?: number;
+  };
 };
 
 const fmtInt = (n?: number) => (n == null || n === 0 ? '' : n.toLocaleString());
@@ -109,7 +109,8 @@ export function PaymentPerformanceTable() {
         </CardHeader>
         <CardContent>
           <p className="text-sm text-muted-foreground">
-            No results yet. Compute the <code>payment_performance_matrix</code> metric for a date range.
+            No results yet. Compute the <code>payment_performance_matrix</code> metric for a date
+            range.
           </p>
         </CardContent>
       </Card>
@@ -130,27 +131,50 @@ export function PaymentPerformanceTable() {
             <span className="text-foreground/80">Period:</span> {periodLabel}
             {global && (
               <>
-                {' '}· <span className="text-foreground/80">Global rows:</span>{' '}
+                {' '}
+                · <span className="text-foreground/80">Global rows:</span>{' '}
                 {global.all.toLocaleString()} ({global.named.toLocaleString()} in named buckets)
               </>
-            )}
-            {' '}· <span className="text-foreground/80">Headline success rate:</span>{' '}
+            )}{' '}
+            · <span className="text-foreground/80">Headline success rate:</span>{' '}
             <span className="font-semibold text-emerald-300">{q.data.value.toFixed(2)}%</span>
           </p>
         </div>
-        <Input
-          placeholder="Filter PG or PM…"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          className="h-8 w-56"
-        />
+        <div className="flex shrink-0 items-center gap-2">
+          <Input
+            placeholder="Filter PG or PM…"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            className="h-8 w-56"
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 whitespace-nowrap"
+            onClick={() =>
+              downloadPaymentPerformanceHtml({
+                periodStart: q.data!.periodStart,
+                periodEnd: q.data!.periodEnd,
+                headlineSuccessRate: q.data!.value,
+                global: q.data!.dimensionsJson.global,
+                rows,
+              })
+            }
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden />
+            Download HTML
+          </Button>
+        </div>
       </CardHeader>
       <CardContent>
         <div className="overflow-x-auto rounded-lg border border-border/60 shadow-sm">
           <table className="w-full text-xs">
             <thead className="bg-gradient-to-r from-indigo-500/15 via-violet-500/10 to-fuchsia-500/10 text-left text-[11px] uppercase tracking-wider text-foreground/85">
               <tr>
-                <th className="sticky left-0 z-10 bg-indigo-500/15 px-3 py-2.5 backdrop-blur">PG &amp; PM</th>
+                <th className="sticky left-0 z-10 bg-indigo-500/15 px-3 py-2.5 backdrop-blur">
+                  PG &amp; PM
+                </th>
                 <th className="px-3 py-2.5 text-right">
                   <span className="text-rose-300">Cancelled</span>
                 </th>
@@ -182,8 +206,8 @@ export function PaymentPerformanceTable() {
               {filtered.map((r, i) => {
                 const isGw = r.level === 'gateway';
                 const label = isGw
-                  ? r.key.payment_gateway ?? '(unknown)'
-                  : r.key.payment_method ?? '(unknown)';
+                  ? (r.key.payment_gateway ?? '(unknown)')
+                  : (r.key.payment_method ?? '(unknown)');
                 if (isGw) {
                   return (
                     <tr
@@ -208,20 +232,47 @@ export function PaymentPerformanceTable() {
                       <td className="px-3 py-2 text-right tabular-nums text-emerald-200">
                         {fmtInt(r.counts.success)}
                       </td>
-                      <td className="px-3 py-2 text-right tabular-nums">{r.total.toLocaleString()}</td>
-                      <td className={cn('px-3 py-2 text-right tabular-nums', goodHigh(r.rates.successRate))}>
+                      <td className="px-3 py-2 text-right tabular-nums">
+                        {r.total.toLocaleString()}
+                      </td>
+                      <td
+                        className={cn(
+                          'px-3 py-2 text-right tabular-nums',
+                          goodHigh(r.rates.successRate),
+                        )}
+                      >
                         {fmtPct(r.rates.successRate)}
                       </td>
-                      <td className={cn('px-3 py-2 text-right tabular-nums', goodLow(r.rates.refundRate))}>
+                      <td
+                        className={cn(
+                          'px-3 py-2 text-right tabular-nums',
+                          goodLow(r.rates.refundRate),
+                        )}
+                      >
                         {fmtPct(r.rates.refundRate)}
                       </td>
-                      <td className={cn('px-3 py-2 text-right tabular-nums', goodLow(r.rates.cancellationRate))}>
+                      <td
+                        className={cn(
+                          'px-3 py-2 text-right tabular-nums',
+                          goodLow(r.rates.cancellationRate),
+                        )}
+                      >
                         {fmtPct(r.rates.cancellationRate)}
                       </td>
-                      <td className={cn('px-3 py-2 text-right tabular-nums', volumeTone(r.volume.overall))}>
+                      <td
+                        className={cn(
+                          'px-3 py-2 text-right tabular-nums',
+                          volumeTone(r.volume.overall),
+                        )}
+                      >
                         {fmtVol(r.volume.overall)}
                       </td>
-                      <td className={cn('px-3 py-2 text-right tabular-nums', volumeTone(r.volume.success))}>
+                      <td
+                        className={cn(
+                          'px-3 py-2 text-right tabular-nums',
+                          volumeTone(r.volume.success),
+                        )}
+                      >
                         {fmtVol(r.volume.success)}
                       </td>
                     </tr>
@@ -253,19 +304,44 @@ export function PaymentPerformanceTable() {
                     <td className="px-3 py-1.5 text-right tabular-nums font-medium text-foreground/90">
                       {r.total.toLocaleString()}
                     </td>
-                    <td className={cn('px-3 py-1.5 text-right tabular-nums', goodHigh(r.rates.successRate))}>
+                    <td
+                      className={cn(
+                        'px-3 py-1.5 text-right tabular-nums',
+                        goodHigh(r.rates.successRate),
+                      )}
+                    >
                       {fmtPct(r.rates.successRate)}
                     </td>
-                    <td className={cn('px-3 py-1.5 text-right tabular-nums', goodLow(r.rates.refundRate))}>
+                    <td
+                      className={cn(
+                        'px-3 py-1.5 text-right tabular-nums',
+                        goodLow(r.rates.refundRate),
+                      )}
+                    >
                       {fmtPct(r.rates.refundRate)}
                     </td>
-                    <td className={cn('px-3 py-1.5 text-right tabular-nums', goodLow(r.rates.cancellationRate))}>
+                    <td
+                      className={cn(
+                        'px-3 py-1.5 text-right tabular-nums',
+                        goodLow(r.rates.cancellationRate),
+                      )}
+                    >
                       {fmtPct(r.rates.cancellationRate)}
                     </td>
-                    <td className={cn('px-3 py-1.5 text-right tabular-nums', volumeTone(r.volume.overall))}>
+                    <td
+                      className={cn(
+                        'px-3 py-1.5 text-right tabular-nums',
+                        volumeTone(r.volume.overall),
+                      )}
+                    >
                       {fmtVol(r.volume.overall)}
                     </td>
-                    <td className={cn('px-3 py-1.5 text-right tabular-nums', volumeTone(r.volume.success))}>
+                    <td
+                      className={cn(
+                        'px-3 py-1.5 text-right tabular-nums',
+                        volumeTone(r.volume.success),
+                      )}
+                    >
                       {fmtVol(r.volume.success)}
                     </td>
                   </tr>
@@ -295,7 +371,9 @@ export function PaymentPerformanceTable() {
           <span className="inline-flex items-center gap-1.5">
             <span className="inline-block h-2 w-3 rounded-sm bg-violet-500/60" /> Volume share
           </span>
-          <span className="ml-auto">Rate cells use a heatmap: green good, amber warn, red bad.</span>
+          <span className="ml-auto">
+            Rate cells use a heatmap: green good, amber warn, red bad.
+          </span>
         </div>
       </CardContent>
     </Card>

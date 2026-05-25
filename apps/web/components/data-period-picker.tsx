@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CalendarRange, Database, Loader2, Play, RotateCcw, FileText } from 'lucide-react';
 import { apiClient } from '@/lib/api-client';
@@ -51,6 +51,7 @@ type RecomputeResult = {
 };
 
 const PRESETS = [
+  { id: 'dataRange', label: 'Uploaded data' },
   { id: 'today', label: 'Today' },
   { id: 'yesterday', label: 'Yesterday' },
   { id: 'last7', label: 'Last 7 days' },
@@ -75,9 +76,28 @@ function addDays(d: Date, n: number): Date {
   return x;
 }
 
-function rangeForPreset(preset: PresetId): { from: string; to: string } | null {
+function uploadDataRange(uploads: ScopeUpload[]): { from: string; to: string } | null {
+  let min: Date | null = null;
+  let max: Date | null = null;
+  for (const u of uploads) {
+    if (!u.minEventDate) continue;
+    const a = new Date(u.minEventDate);
+    const b = u.maxEventDate ? new Date(u.maxEventDate) : a;
+    if (!min || a < min) min = a;
+    if (!max || b > max) max = b;
+  }
+  if (!min || !max) return null;
+  return { from: ymd(startOfDay(min)), to: ymd(startOfDay(max)) };
+}
+
+function rangeForPreset(
+  preset: PresetId,
+  uploads: ScopeUpload[] = [],
+): { from: string; to: string } | null {
   const today = startOfDay(new Date());
   switch (preset) {
+    case 'dataRange':
+      return uploadDataRange(uploads);
     case 'today':
       return { from: ymd(today), to: ymd(today) };
     case 'yesterday': {
@@ -118,22 +138,42 @@ export function DataPeriodPicker({ onRunComplete }: Props) {
     },
   });
 
-  // Default preset: "Last month" if today is past the 5th, else month-to-date so April-month uploads land naturally for now.
-  const [preset, setPreset] = useState<PresetId>('lastMonth');
-  const [from, setFrom] = useState<string>(() => rangeForPreset('lastMonth')!.from);
-  const [to, setTo] = useState<string>(() => rangeForPreset('lastMonth')!.to);
+  const [preset, setPreset] = useState<PresetId>('dataRange');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
   const [uploadId, setUploadId] = useState<string>('');
   const [lastRun, setLastRun] = useState<RecomputeResult | null>(null);
+  const didInit = useRef(false);
 
-  // When preset changes (other than custom), update from/to.
+  const uploads = scope.data?.uploads ?? [];
+
+  // When scope loads or preset changes, apply date range.
   useEffect(() => {
-    const r = rangeForPreset(preset);
+    const r = rangeForPreset(preset, uploads);
     if (r) {
       setFrom(r.from);
       setTo(r.to);
     }
-  }, [preset]);
+  }, [preset, uploads]);
+
+  // On first scope load, default to uploaded data range and select Metabase if present.
+  useEffect(() => {
+    if (!scope.data || didInit.current) return;
+    didInit.current = true;
+    const dr = uploadDataRange(scope.data.uploads);
+    if (dr) {
+      setFrom(dr.from);
+      setTo(dr.to);
+      setPreset('dataRange');
+    }
+    const metabase = scope.data.dataSources.find((s) => s.name.toLowerCase().includes('metabase'));
+    if (metabase) {
+      setSelectedSources([metabase.id]);
+      const first = scope.data.uploads.find((u) => u.dataSourceId === metabase.id);
+      if (first) setUploadId(first.id);
+    }
+  }, [scope.data]);
 
   // If sources selection narrows to a single source, allow upload-narrowing; reset upload otherwise.
   useEffect(() => {
@@ -141,7 +181,7 @@ export function DataPeriodPicker({ onRunComplete }: Props) {
   }, [selectedSources]);
 
   const sources = scope.data?.dataSources ?? [];
-  const uploads = scope.data?.uploads ?? [];
+  const dataRangeHint = uploadDataRange(uploads);
   const eligibleUploads = useMemo(() => {
     if (selectedSources.length !== 1) return [];
     return uploads.filter((u) => u.dataSourceId === selectedSources[0]);
@@ -172,6 +212,7 @@ export function DataPeriodPicker({ onRunComplete }: Props) {
       // Refresh anything dashboard-related.
       qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
       qc.invalidateQueries({ queryKey: ['payment-performance'] });
+      qc.invalidateQueries({ queryKey: ['gateway-fee-pct'] });
       qc.invalidateQueries({ queryKey: ['metric-results'] });
       onRunComplete?.(data);
     },
@@ -183,7 +224,12 @@ export function DataPeriodPicker({ onRunComplete }: Props) {
     );
   };
   const reset = () => {
-    setPreset('lastMonth');
+    setPreset('dataRange');
+    const dr = uploadDataRange(uploads);
+    if (dr) {
+      setFrom(dr.from);
+      setTo(dr.to);
+    }
     setSelectedSources([]);
     setUploadId('');
   };
@@ -244,6 +290,20 @@ export function DataPeriodPicker({ onRunComplete }: Props) {
           </div>
           {!toValid && (
             <p className="mt-1 text-[11px] text-rose-400">End date must be on or after start.</p>
+          )}
+          {dataRangeHint && (
+            <p className="mt-1.5 text-[11px] text-cyan-200/90">
+              Parsed uploads span{' '}
+              <span className="font-medium text-foreground">{dataRangeHint.from}</span> →{' '}
+              <span className="font-medium text-foreground">{dataRangeHint.to}</span>. Use{' '}
+              <span className="font-medium">Uploaded data</span> then Run.
+            </p>
+          )}
+          {uploads.length > 0 && !dataRangeHint && (
+            <p className="mt-1.5 text-[11px] text-amber-200/90">
+              No event dates on uploads — reprocess the file on the Uploads page after updating the
+              API.
+            </p>
           )}
         </div>
 
@@ -333,7 +393,9 @@ export function DataPeriodPicker({ onRunComplete }: Props) {
               ) : (
                 <Play className="mr-1.5 h-3.5 w-3.5" />
               )}
-              {recompute.isPending ? 'Running…' : `Run on ${targetMetricCount} metric${targetMetricCount === 1 ? '' : 's'}`}
+              {recompute.isPending
+                ? 'Running…'
+                : `Run on ${targetMetricCount} metric${targetMetricCount === 1 ? '' : 's'}`}
             </Button>
           </div>
           <p className="text-[11px] text-muted-foreground">
@@ -357,8 +419,7 @@ export function DataPeriodPicker({ onRunComplete }: Props) {
       )}
       {lastRun && !recompute.isPending && (
         <div className="mt-3 rounded-md border border-emerald-500/20 bg-emerald-500/[0.06] px-3 py-2 text-xs text-emerald-100">
-          <span className="font-semibold">Recompute complete.</span>{' '}
-          {lastRun.computed} succeeded
+          <span className="font-semibold">Recompute complete.</span> {lastRun.computed} succeeded
           {lastRun.failed > 0 && (
             <span className="text-rose-300"> · {lastRun.failed} failed</span>
           )}{' '}

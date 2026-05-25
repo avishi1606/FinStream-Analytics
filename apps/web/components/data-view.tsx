@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Skeleton } from '@/components/ui/skeleton';
+import { formatApiError } from '@/lib/api-error';
 
 type DataViewProps<T> = {
   isLoading: boolean;
@@ -10,7 +11,14 @@ type DataViewProps<T> = {
   skeleton?: React.ReactNode;
 };
 
-export function DataView<T>({ isLoading, error, data, children, empty, skeleton }: DataViewProps<T>) {
+export function DataView<T>({
+  isLoading,
+  error,
+  data,
+  children,
+  empty,
+  skeleton,
+}: DataViewProps<T>) {
   if (isLoading) {
     return (
       <>
@@ -25,8 +33,9 @@ export function DataView<T>({ isLoading, error, data, children, empty, skeleton 
   }
   if (error) {
     return (
-      <div className="rounded-md border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
-        Something went wrong. Please retry.
+      <div className="rounded-md border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive space-y-2">
+        <p className="font-medium">Something went wrong</p>
+        <p className="text-destructive/90">{formatApiError(error)}</p>
       </div>
     );
   }

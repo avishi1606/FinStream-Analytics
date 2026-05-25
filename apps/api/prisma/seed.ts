@@ -28,7 +28,11 @@ async function main() {
     {
       name: 'OPERATOR',
       displayName: 'Operator',
-      permissions: [PermissionCode.UPLOAD_CREATE, PermissionCode.DASHBOARD_VIEW, PermissionCode.AI_RUN],
+      permissions: [
+        PermissionCode.UPLOAD_CREATE,
+        PermissionCode.DASHBOARD_VIEW,
+        PermissionCode.AI_RUN,
+      ],
     },
     {
       name: 'VIEWER',
@@ -62,15 +66,17 @@ async function main() {
     update: { passwordHash },
   });
 
+  const metabaseConfig = { columnMap: {}, dateColumn: 'created' };
+
   const dsMetabase = await prisma.dataSource.upsert({
     where: { id: 'seed_metabase' },
     create: {
       id: 'seed_metabase',
       name: 'Metabase Transactions',
       kind: 'METABASE',
-      configJson: { columnMap: {} },
+      configJson: metabaseConfig,
     },
-    update: { name: 'Metabase Transactions', kind: 'METABASE' },
+    update: { name: 'Metabase Transactions', kind: 'METABASE', configJson: metabaseConfig },
   });
 
   const dsGateway = await prisma.dataSource.upsert({
@@ -95,6 +101,28 @@ async function main() {
     update: { name: 'Settlement Export', kind: 'SETTLEMENT' },
   });
 
+  const financialConfig = {
+    columnMap: {},
+    dateColumn: 'post_date',
+    numeratorField: 'acquirer_fee',
+    denominatorField: 'gross_amount',
+  };
+
+  const dsFinancial = await prisma.dataSource.upsert({
+    where: { id: 'seed_financial_action' },
+    create: {
+      id: 'seed_financial_action',
+      name: 'Financial Action Report',
+      kind: 'SETTLEMENT',
+      configJson: financialConfig,
+    },
+    update: {
+      name: 'Financial Action Report',
+      kind: 'SETTLEMENT',
+      configJson: financialConfig,
+    },
+  });
+
   const dictRows = [
     {
       dataSourceId: dsMetabase.id,
@@ -117,6 +145,36 @@ async function main() {
       columnName: 'settlement_amount',
       dataType: 'number',
       description: 'Settled amount in reporting currency',
+      isRequired: true,
+    },
+    {
+      dataSourceId: dsFinancial.id,
+      columnName: 'post_date',
+      dataType: 'date',
+      description: 'Posting date for fee % aggregation (DD/MM/YY in exports)',
+      isRequired: true,
+    },
+    {
+      dataSourceId: dsFinancial.id,
+      columnName: 'acquirer_fee',
+      dataType: 'number',
+      description: 'Acquirer fees (signed; often negative in exports)',
+      isRequired: true,
+      gatewayNotes: 'Summed per post date for fee % numerator',
+    },
+    {
+      dataSourceId: dsFinancial.id,
+      columnName: 'gross_amount',
+      dataType: 'number',
+      description: 'Gross amount (signed sum per post date)',
+      isRequired: true,
+      gatewayNotes: 'Summed per post date for fee % denominator',
+    },
+    {
+      dataSourceId: dsFinancial.id,
+      columnName: 'payment_gateway',
+      dataType: 'string',
+      description: 'PSP tag — set at upload (Checkout, Triple A, Payabl, Nuvei)',
       isRequired: true,
     },
   ];
@@ -166,8 +224,11 @@ async function main() {
       inputColumnsJson: { status: 'payment_status', amount: 'amount' },
       exclusionsJson: { exclude: ['test_merchants', 'voided_before_capture'] },
       thresholdsJson: { warn_below: 0.92, critical_below: 0.88 },
-      examplesJson: [{ scenario: 'Holiday traffic spike', note: 'Compare to same weekday baseline' }],
-      notes: 'Edit this version in Analysis Lab; future metric runs use linked MetricDefinition.aggregationJson.',
+      examplesJson: [
+        { scenario: 'Holiday traffic spike', note: 'Compare to same weekday baseline' },
+      ],
+      notes:
+        'Edit this version in Analysis Lab; future metric runs use linked MetricDefinition.aggregationJson.',
       authorId: adminUser.id,
     },
     update: {},
@@ -212,19 +273,70 @@ async function main() {
     data: { currentVersionId: vCapture.id },
   });
 
+  const metabaseAcceptanceAgg = {
+    engine: 'count_ratio_v1',
+    dataSourceId: dsMetabase.id,
+    numerator: {
+      where: { order_status: { in: ['success', 'Success', 'SUCCESS'] } },
+    },
+    multiplier: 100,
+  };
+
+  const metabaseCaptureAgg = {
+    engine: 'count_ratio_v1',
+    dataSourceId: dsMetabase.id,
+    numerator: {
+      where: { order_status: { in: ['success', 'Success', 'SUCCESS'] } },
+    },
+    denominator: {
+      where: {
+        order_status: {
+          in: ['success', 'failed', 'Success', 'Failed', 'SUCCESS', 'FAILED', 'Cancelled'],
+        },
+      },
+    },
+    multiplier: 100,
+  };
+
+  const metabasePivotAgg = {
+    engine: 'multi_status_pivot_v1',
+    dataSourceId: dsMetabase.id,
+    groupBy: ['payment_gateway', 'payment_method'],
+    statusField: 'order_status',
+    statuses: {
+      success: ['success', 'Success', 'SUCCESS'],
+      cancelled: ['cancelled', 'Cancelled', 'CANCELLED'],
+      failed: ['failed', 'Failed', 'FAILED', 'Restricted'],
+      fullRefund: ['full refund', 'Full Refund', 'full_refund'],
+      partialRefund: ['partial refund', 'Partial Refund', 'partial_refund'],
+    },
+    rates: {
+      successRate: { num: ['success'], den: ['named'] },
+      refundRate: { num: ['fullRefund', 'partialRefund'], den: ['success'] },
+      cancellationRate: { num: ['cancelled'], den: ['named'] },
+    },
+    volumeShares: {
+      overall: { numerator: ['all'], denominator: ['all'] },
+      success: { numerator: ['success'], denominator: ['success'] },
+    },
+    multiplier: 100,
+    headlineRate: 'successRate',
+    excludeBlankOuter: false,
+  };
+
   await prisma.metricDefinition.upsert({
     where: { id: 'seed_metric_acceptance' },
     create: {
       id: 'seed_metric_acceptance',
       methodologyId: methAcceptance.id,
       metricKey: 'payment_acceptance_rate',
-      aggregationJson: { engine: 'stub_v1', op: 'ratio', num: 'authorized', den: 'initiated' },
+      aggregationJson: metabaseAcceptanceAgg,
       filtersJson: {},
       groupByJson: [],
       outputUnit: 'PERCENT',
       isActive: true,
     },
-    update: { isActive: true },
+    update: { aggregationJson: metabaseAcceptanceAgg, isActive: true },
   });
 
   await prisma.metricDefinition.upsert({
@@ -233,13 +345,85 @@ async function main() {
       id: 'seed_metric_capture',
       methodologyId: methCapture.id,
       metricKey: 'capture_success_rate',
-      aggregationJson: { engine: 'stub_v1', op: 'ratio', num: 'captured', den: 'authorized' },
+      aggregationJson: metabaseCaptureAgg,
       filtersJson: {},
       groupByJson: [],
       outputUnit: 'PERCENT',
       isActive: true,
     },
-    update: { isActive: true },
+    update: { aggregationJson: metabaseCaptureAgg, isActive: true },
+  });
+
+  const methPerf = await prisma.analysisMethodology.upsert({
+    where: { id: 'seed_meth_performance' },
+    create: {
+      id: 'seed_meth_performance',
+      metricKey: 'payment_performance_matrix',
+      title: 'Payment performance matrix',
+      description: 'Gateway × method pivot of order statuses',
+      isActive: true,
+    },
+    update: { title: 'Payment performance matrix', isActive: true },
+  });
+
+  await prisma.metricDefinition.upsert({
+    where: { id: 'seed_metric_performance' },
+    create: {
+      id: 'seed_metric_performance',
+      methodologyId: methPerf.id,
+      metricKey: 'payment_performance_matrix',
+      aggregationJson: metabasePivotAgg,
+      filtersJson: {},
+      groupByJson: ['payment_gateway', 'payment_method'],
+      outputUnit: 'PERCENT',
+      isActive: true,
+    },
+    update: { aggregationJson: metabasePivotAgg, isActive: true },
+  });
+
+  const methFeePct = await prisma.analysisMethodology.upsert({
+    where: { id: 'seed_meth_gateway_fee_pct' },
+    create: {
+      id: 'seed_meth_gateway_fee_pct',
+      metricKey: 'gateway_fee_pct_daily',
+      title: 'Gateway fee % (daily)',
+      description:
+        'Fee percentage by post date: sum(acquirer fees) / sum(gross amount) per gateway.',
+      rationale: 'Tracks acquirer cost as a share of gross volume from financial action reports.',
+      isActive: true,
+    },
+    update: {
+      title: 'Gateway fee % (daily)',
+      description:
+        'Fee percentage by post date: sum(acquirer fees) / sum(gross amount) per gateway.',
+      isActive: true,
+    },
+  });
+
+  const feePctAgg = {
+    engine: 'sum_ratio_by_date_v1',
+    dataSourceId: dsFinancial.id,
+    numeratorField: 'acquirer_fee',
+    denominatorField: 'gross_amount',
+    multiplier: 100,
+    valueOp: 'sum',
+    groupBy: ['payment_gateway'],
+    groupByDate: true,
+  };
+
+  await prisma.metricDefinition.upsert({
+    where: { id: 'seed_metric_gateway_fee_pct' },
+    create: {
+      id: 'seed_metric_gateway_fee_pct',
+      methodologyId: methFeePct.id,
+      metricKey: 'gateway_fee_pct_daily',
+      aggregationJson: feePctAgg,
+      filtersJson: {},
+      groupByJson: ['payment_gateway', 'post_date'],
+      outputUnit: 'PERCENT',
+      isActive: true,
+    },
+    update: { aggregationJson: feePctAgg, isActive: true },
   });
 
   // eslint-disable-next-line no-console

@@ -8,6 +8,7 @@ import { DataPeriodPicker } from '@/components/data-period-picker';
 import { DataView } from '@/components/data-view';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { PaymentPerformanceTable } from '@/components/payment-performance-table';
+import { GatewayFeePctTable } from '@/components/gateway-fee-pct-table';
 
 type DashboardSummary = {
   metrics: Array<{
@@ -40,7 +41,15 @@ const ACCENT_BY_KEY: Record<string, KpiAccent> = {
   checkout_fee_pct_daily: 'amber',
   checkout_avg_cost_by_method: 'sky',
 };
-const FALLBACK_ACCENTS: KpiAccent[] = ['emerald', 'cyan', 'violet', 'amber', 'sky', 'rose', 'indigo'];
+const FALLBACK_ACCENTS: KpiAccent[] = [
+  'emerald',
+  'cyan',
+  'violet',
+  'amber',
+  'sky',
+  'rose',
+  'indigo',
+];
 
 const STATUS_ACCENT: Record<string, string> = {
   PARSED: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/20',
@@ -88,7 +97,11 @@ export default function DashboardPage() {
       >
         {(d) => {
           const headlineMetrics = d.metrics
-            .filter((m) => m.metricKey !== 'payment_performance_matrix')
+            .filter(
+              (m) =>
+                m.metricKey !== 'payment_performance_matrix' &&
+                m.metricKey !== 'gateway_fee_pct_daily',
+            )
             .slice(0, 4);
           return (
             <>
@@ -105,7 +118,10 @@ export default function DashboardPage() {
                       value={r ? r.value.toFixed(2) : '—'}
                       delta={period}
                       hint={m.outputUnit}
-                      accent={ACCENT_BY_KEY[m.metricKey] ?? FALLBACK_ACCENTS[idx % FALLBACK_ACCENTS.length]}
+                      accent={
+                        ACCENT_BY_KEY[m.metricKey] ??
+                        FALLBACK_ACCENTS[idx % FALLBACK_ACCENTS.length]
+                      }
                     />
                   );
                 })}
@@ -120,6 +136,8 @@ export default function DashboardPage() {
               </div>
 
               <PaymentPerformanceTable />
+
+              <GatewayFeePctTable />
 
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
                 <Card className="lg:col-span-2 ring-1 ring-indigo-500/10 bg-gradient-to-br from-indigo-500/[0.04] to-transparent">
